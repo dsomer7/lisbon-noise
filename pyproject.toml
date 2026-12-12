@@ -1,0 +1,27 @@
+[project]
+name = "lisnoise"
+version = "0.1.0"
+description = "An aircraft noise map of Lisbon airport, from public flight tracks"
+readme = "README.md"
+authors = [
+    { name = "David Ferreira", email = "85129943+dsomer7@users.noreply.github.com" }
+]
+requires-python = ">=3.13"
+dependencies = [
+    "matplotlib==3.11.2",
+    "numpy==2.5.5",
+    "pandas==3.1.2",
+    "pyarrow==26.0.1",
+    "pytest==9.2.0",
+]
+
+[project.scripts]
+lisnoise = "lisnoise.main:main"
+lisnoise-extract = "lisnoise.extract:main"
+
+[build-system]
+requires = ["uv_build>=0.13.5,<0.14.0"]
+build-backend = "uv_build"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
