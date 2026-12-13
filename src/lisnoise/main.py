@@ -4,11 +4,23 @@ import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
 
-from lisnoise.airport import load_runway_ends
+from lisnoise.airport import FEET, load_runway_ends
 from lisnoise.flights import classify_flights, number_flights
 from lisnoise.metar import load_metars
-from lisnoise.periods import LOCAL_TIME, period_of
+from lisnoise.quality import (
+    CATEGORIES,
+    add_qnh,
+    altitude_above_sea,
+    distance_to_threshold,
+    emitter_categories,
+    glide_path_ft,
+    go_arounds,
+    offset_from_centre_line,
+    time_steps,
+)
+from lisnoise.trace import load_trace, trace_path
 
+DAY_DIR = Path("data/raw/2026-12-02")
 POINTS_FILE = Path("data/lppt-2026-12-02.parquet")
 RUNWAYS_FILE = Path("data/runways.csv")
 METAR_FILE = Path("data/metar-lppt-2026-12-02.csv")
@@ -16,70 +28,99 @@ METAR_FILE = Path("data/metar-lppt-2026-12-02.csv")
 
 def main() -> None:
     ends = load_runway_ends(RUNWAYS_FILE)
-    flights = classify_flights(number_flights(pd.read_parquet(POINTS_FILE)), ends)
+    runway_02 = ends[0]
+    air = number_flights(pd.read_parquet(POINTS_FILE))
+    flights = classify_flights(air, ends)
+    air = air.join(flights["kind"], on="flight")
+    air["step"] = time_steps(air)
+    air = add_qnh(air, load_metars(METAR_FILE))
 
-    moves = flights[flights["kind"].isin(["arrival", "departure"])].copy()
-    # The moment that counts: touchdown for an arrival, lift-off for a departure.
-    moves["time"] = moves["end"].where(moves["kind"] == "arrival", moves["start"])
-    moves["hour"] = moves["time"].dt.tz_convert(LOCAL_TIME).dt.hour
-    moves["period"] = period_of(moves["time"])
-    moves["airline"] = moves["callsign"].str[:3]
+    # 1. How often do positions arrive?
+    moves = air[air["kind"].isin(["arrival", "departure"])]
+    print("positions of arrivals and departures, by source:")
+    print(moves.groupby("source")["step"].agg(["size", "median"]).to_string())
+    print(f"steps over 10 s: {(moves['step'] > 10).sum()} of {moves['step'].count()}, "
+          f"over 30 s: {(moves['step'] > 30).sum()}")
 
-    print(f"{len(moves)} movements: {(moves['kind'] == 'arrival').sum()} arrivals, "
-          f"{(moves['kind'] == 'departure').sum()} departures")
-    print(f"for comparison: 227 000 movements in 2025 = {227_000 / 365:.0f} a day on average")
-    print("by period:")
-    print(moves.groupby(["period", "kind"]).size().unstack().loc[["day", "evening", "night"]].to_string())
-    print("busiest hours:")
-    print(moves["hour"].value_counts().head(3).to_string())
+    # 2. Which pressure do the aircraft measure their altitude from?
+    print("QNH set in the aircraft:")
+    print(moves["qnh"].value_counts().head(6).to_string())
+    print(f"QNH in the weather reports: {air['metar_qnh'].min()} to {air['metar_qnh'].max()} hPa")
 
-    in_a_row = moves.sort_values("time").groupby("icao")["kind"].apply(lambda k: (k == k.shift()).sum())
-    print(f"aircraft with two arrivals or two departures in a row: {(in_a_row > 0).sum()}")
+    # 3. The final approach: altitudes against the 3° glide path.
+    arrivals = air[air["kind"] == "arrival"].copy()
+    arrivals["distance"] = distance_to_threshold(arrivals["x"], arrivals["y"], runway_02)
+    arrivals["offset"] = offset_from_centre_line(arrivals["x"], arrivals["y"], runway_02)
+    arrivals["above_sea"] = altitude_above_sea(arrivals["alt_baro"], arrivals["metar_qnh"])
+    arrivals["glide"] = glide_path_ft(arrivals["distance"], runway_02)
+    on_line = arrivals[arrivals["offset"].abs() < 500]
+    final = on_line[on_line["distance"].between(2000, 10000)]
+    print(f"on final, 2-10 km before the threshold: {final['flight'].nunique()} arrivals, "
+          f"90% of positions within {final['offset'].abs().quantile(0.9):.0f} m of the centre line")
+    print("median height above the glide path:")
+    for column in ["alt_baro", "above_sea", "alt_geom"]:
+        print(f"  {column:9}: {(final[column] - final['glide']).median():5.0f} ft")
+    print(f"geometric minus corrected: {((final['alt_geom'] - final['above_sea']) * FEET).median():.0f} m")
+    within = (final["above_sea"] - final["glide"]).abs() < 100
+    print(f"corrected altitude within 100 ft of the glide path: {within.mean():.1%}")
 
-    print("types:")
-    print(moves["type"].value_counts(dropna=False).head(10).to_string())
-    print(f"movements without a type: {moves['type'].isna().sum()}")
-    print("airlines:")
-    print(moves["airline"].value_counts().head(8).to_string())
+    for flight in go_arounds(arrivals):
+        row = flights.loc[flight]
+        print(f"go-around: {row['callsign']} {row['registration']} {row['type']}, "
+              f"arrival from {row['start']:%H:%M} to {row['end']:%H:%M}")
 
-    metars = load_metars(METAR_FILE)
-    runway_02 = ends[0].heading
-    angle = np.radians(metars["wind_dir"] - runway_02)
-    metars["headwind"] = metars["wind_kt"] * np.cos(angle)
-    metars["crosswind"] = metars["wind_kt"] * np.sin(angle)
-    print(f"wind: from {metars['wind_dir'].min()}° to {metars['wind_dir'].max()}°, "
-          f"{metars['wind_kt'].min()} to {metars['wind_kt'].max()} kt; on runway 02, headwind "
-          f"{metars['headwind'].min():.1f} to {metars['headwind'].max():.1f} kt, crosswind up to "
-          f"{metars['crosswind'].abs().max():.1f} kt")
-    print(f"QNH: {metars['qnh'].min()} to {metars['qnh'].max()} hPa")
+    # 4. Two flights that don't look right.
+    tap087 = air[air["callsign"] == "TAP087"]
+    first_altitude = tap087["alt_baro"].first_valid_index()
+    print(f"TAP087: first position {tap087['time'].iloc[0]:%H:%M:%S} at {tap087['gs'].iloc[0]} kt "
+          f"with no altitude; first altitude {tap087.loc[first_altitude, 'alt_baro']:.0f} ft "
+          f"at {tap087.loc[first_altitude, 'time']:%H:%M:%S}")
 
-    fig, (ax_hour, ax_wind, ax_type) = plt.subplots(1, 3, figsize=(17, 5), width_ratios=[1.3, 1.3, 1])
+    mystery = air[air["registration"] == "9H-IRI"]
+    slowest = mystery.loc[mystery["gs"].idxmin()]
+    print(f"9H-IRI: slowest {slowest['gs']} kt at {slowest['alt_baro']:.0f} ft, "
+          f"({slowest['x'] / 1000:.1f}, {slowest['y'] / 1000:.1f}) km, {slowest['lat']:.4f}, {slowest['lon']:.4f}")
+    for icao in ["4d211c", "4403a7"]:
+        data = load_trace(trace_path(DAY_DIR, icao))
+        for category in sorted(emitter_categories(data)):
+            print(f"{icao} {data['r']} {data['t']}: the transponder says {category}, {CATEGORIES[category]}")
 
-    per_hour = moves.groupby(["hour", "kind"]).size().unstack(fill_value=0).reindex(range(24), fill_value=0)
-    ax_hour.bar(per_hour.index, per_hour["arrival"], color="tab:blue", label="arrivals")
-    ax_hour.bar(per_hour.index, per_hour["departure"], bottom=per_hour["arrival"], color="tab:red",
-                label="departures")
-    ax_hour.axvspan(19.5, 22.5, color="orange", alpha=0.15, label="evening", zorder=0)
-    ax_hour.axvspan(-0.5, 6.5, color="grey", alpha=0.2, label="night", zorder=0)
-    ax_hour.axvspan(22.5, 23.5, color="grey", alpha=0.2, zorder=0)
-    ax_hour.set_xlabel("Hour (local time)")
-    ax_hour.set_ylabel("Movements")
-    ax_hour.legend(loc="upper left")
+    fig, (ax_steps, ax_final, ax_map) = plt.subplots(1, 3, figsize=(17, 5.5), width_ratios=[1, 1.4, 1])
 
-    ax_wind.plot(metars["time"], metars["headwind"], "o-", label="headwind on runway 02")
-    ax_wind.plot(metars["time"], metars["crosswind"], "o-", label="crosswind (from the right)")
-    ax_wind.axhline(0, color="grey", lw=0.8)
-    ax_wind.set_xlabel("Time (UTC)")
-    ax_wind.set_ylabel("Wind [kt]")
-    ax_wind.xaxis.set_major_formatter(plt.matplotlib.dates.DateFormatter("%H:%M"))
-    ax_wind.legend(loc="lower left")
+    bins = np.arange(0, 20.5, 0.5)
+    for source, colour in [("adsb_icao", "tab:blue"), ("mlat", "tab:orange")]:
+        steps = moves.loc[moves["source"] == source, "step"]
+        ax_steps.hist(steps, bins=bins, density=True, alpha=0.6, color=colour, label=source)
+    ax_steps.set_xlabel("Time since the previous position [s]")
+    ax_steps.set_ylabel("Share of positions (per second)")
+    ax_steps.legend()
 
-    types = moves["type"].fillna("unknown").value_counts().head(12).iloc[::-1]
-    ax_type.barh(types.index, types.values)
-    ax_type.set_xlabel("Movements")
+    near = on_line[on_line["distance"].between(-500, 15000)]
+    ax_final.scatter(near["distance"] / 1000, near["alt_baro"], s=1, color="grey", label="barometric, as sent")
+    ax_final.scatter(near["distance"] / 1000, near["above_sea"], s=1, color="tab:blue",
+                     label="corrected with the QNH")
+    line = np.array([0, 15000])
+    ax_final.plot(line / 1000, glide_path_ft(line, runway_02), "r-", lw=1.5, label="3° glide path")
+    ax_final.set_xlim(15, -0.5)
+    ax_final.set_ylim(-500, 4000)
+    ax_final.set_xlabel("Distance before the threshold of runway 02 [km]")
+    ax_final.set_ylabel("Altitude [ft]")
+    ax_final.legend(loc="upper left", markerscale=8)
 
-    fig.suptitle(f"Lisbon airport, 2 December 2026: {len(moves)} movements")
+    b = ends[1]
+    ax_map.plot([runway_02.x / 1000, b.x / 1000], [runway_02.y / 1000, b.y / 1000], "k-", lw=3)
+    dots = ax_map.scatter(mystery["x"] / 1000, mystery["y"] / 1000, c=mystery["gs"], s=6, cmap="viridis")
+    fig.colorbar(dots, ax=ax_map, label="Ground speed [kt]")
+    ax_map.plot(slowest["x"] / 1000, slowest["y"] / 1000, "rx", ms=10)
+    ax_map.set_xlim(-8, 4)
+    ax_map.set_ylim(-9, 3)
+    ax_map.set_aspect("equal")
+    ax_map.set_xlabel("East [km]")
+    ax_map.set_ylabel("North [km]")
+    ax_map.set_title("9H-IRI, 18:31-19:51 UTC")
+
+    fig.suptitle("How good is the data? Lisbon, 2 December 2026")
     fig.tight_layout()
     Path("plots").mkdir(exist_ok=True)
-    fig.savefig("plots/05-the-day.png", dpi=150)
-    print("Saved plots/05-the-day.png")
+    fig.savefig("plots/06-data-quality.png", dpi=150)
+    print("Saved plots/06-data-quality.png")
