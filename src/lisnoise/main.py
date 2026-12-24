@@ -1,84 +1,79 @@
+import time
 from pathlib import Path
 
 import matplotlib.pyplot as plt
-import pandas as pd
+import numpy as np
 
-from lisnoise.reference import (
-    all_cases,
-    compare_grid,
-    compare_receptors,
-    compare_segments,
-    reference_segments,
-    rms,
-)
+from lisnoise.day import load_day
+from lisnoise.event import movement_levels
+from lisnoise.grid import LISBON, footprint
+from lisnoise.stations import load_stations
 
-AIM_DB = 0.01  # Volume 3, §4.3: what the RMS difference should be reduced to
+POINTS_FILE = Path("data/lppt-2026-12-02.parquet")
+RUNWAYS_FILE = Path("data/runways.csv")
+METAR_FILE = Path("data/metar-lppt-2026-12-02.csv")
+
+FLIGHTS = ["TAP15NC", "TAP16LN", "DTA651"]  # an A320neo landing, one taking off, and a 777-300ER
+LEVELS = np.arange(60, 111, 5)  # dB, the colours of the map
 
 
 def main() -> None:
-    cases = all_cases()
-    at_receptors = {case: compare_receptors(case) for case in cases}
-    on_grid = {case: compare_grid(case) for case in cases}
+    day = load_day(POINTS_FILE, RUNWAYS_FILE, METAR_FILE)
+    movements = {callsign: day.movement(day.find(callsign)) for callsign in FLIGHTS}
+    grid, stations = LISBON, load_stations()
+    print(f"{grid.shape[0]} rows x {grid.shape[1]} columns = {grid.x.size * grid.y.size} listeners, "
+          f"{len(list(grid.blocks()))} blocks")
 
-    # 1. Every case, at the receptors and on the grid.
-    print("            receptors (table B-1)    grid (table B-3)")
-    print("case    segm.   n  largest diff.      n     RMS  largest diff.")
-    for case in cases:
-        points, grid = at_receptors[case], on_grid[case]
-        d_points, d_grid = points["ours"] - points["reference"], grid["ours"] - grid["reference"]
-        print(f"{case} {len(reference_segments(case)):6d} {len(points):3d} {d_points.abs().max():14.4f} "
-              f"{len(grid):6d} {rms(d_grid):7.4f} {d_grid.abs().max():14.4f}  "
-              f"{'ok' if rms(d_grid) <= AIM_DB else 'NOT OK'}")
-    points = pd.concat(at_receptors)
-    grid = pd.concat(on_grid)
-    differences = points["ours"] - points["reference"]
-    d_grid = grid["ours"] - grid["reference"]
-    same = (points["ours"].round(2) == points["reference"]).sum()
-    print(f"all {len(points)} receptors: mean {differences.abs().mean():.4f} dB, "
-          f"largest {differences.abs().max():.4f} dB; {same} the same when rounded to 0.01 dB")
-    print(f"all {len(grid)} grid points: RMS {rms(d_grid):.4f} dB, largest {d_grid.abs().max():.4f} dB")
+    # 1. The same footprint, calculated three ways.
+    movement = movements[FLIGHTS[1]]
+    x, y = np.meshgrid(grid.x, grid.y)
+    ways = {
+        "all at once": lambda: movement_levels(movement, x, y),
+        "in blocks": lambda: footprint(movement, grid, reach=np.inf),
+        "in blocks, within reach": lambda: footprint(movement, grid),
+    }
+    results = {}
+    for name, calculate in ways.items():
+        start = time.perf_counter()
+        results[name], _ = calculate()
+        print(f"  {name:24s} {time.perf_counter() - start:5.1f} s")
+    exact, quick = results["all at once"], results["in blocks, within reach"]
+    print(f"  blocks change the SEL by at most {np.abs(exact - results['in blocks']).max():.5f} dB")
+    for low in (40, 50, 60, 70):
+        print(f"  the reach costs at most {(exact - quick)[exact > low].max():.4f} dB where the SEL is over {low} dB")
 
-    # 2. Every term of every segment.
-    segments = pd.concat({(case, receptor): compare_segments(case, receptor)
-                          for case in cases for receptor in at_receptors[case].index})
-    print(f"\nall {len(segments)} segments (table B-2), largest difference of each term:")
-    for term, difference in segments.abs().max().items():
-        unit = {"distance": "m", "power": "lb or %", "elevation": "°"}.get(term, "dB")
-        where = segments[term].abs().idxmax()
-        print(f"  {term:13s} {difference:8.4f} {unit:7s}  ({where[0]}, {where[1]}, segment {where[2] + 1})")
+    # 2. The footprints.
+    footprints = {callsign: footprint(movement, grid) for callsign, movement in movements.items()}
+    print("\nSEL over        70 dB      80 dB      90 dB")
+    for callsign, (sel, _) in footprints.items():
+        areas = [(sel > level).sum() * grid.cell_km2 for level in (70, 80, 90)]
+        print(f"{callsign}  " + "".join(f"{area:7.1f} km2" for area in areas))
 
-    fig, axes = plt.subplots(1, 3, figsize=(18, 6))
-    ax_points, ax_grid, ax_map = axes
-    for i, case in enumerate(cases):
-        d = at_receptors[case]["ours"] - at_receptors[case]["reference"]
-        ax_points.plot([i] * len(d), d * 1000, "o", ms=5, alpha=0.6, color="tab:blue")
-    ax_points.set_xticks(range(len(cases)), cases, rotation=60)
-    ax_points.set_ylim(-12, 12)
-    ax_points.axhspan(-5, 5, color="lightgrey", zorder=0, label="invisible after rounding to 0.01 dB")
-    ax_points.set_ylabel("Ours minus the reference [thousandths of a dB]")
-    ax_points.set_title("SEL at the receptors")
-    ax_points.legend()
+    print("\nSEL / LAmax at the monitoring stations")
+    print(" " * 22 + "".join(f"{callsign:>14s}" for callsign in FLIGHTS))
+    for name, station in stations.iterrows():
+        levels = [movement_levels(movements[callsign], station["x"], station["y"]) for callsign in FLIGHTS]
+        print(f"{name:22s}" + "".join(f"{sel:8.1f} /{lamax:4.0f}" for sel, lamax in levels))
 
-    ax_grid.hist(d_grid * 1000, bins=60, color="tab:blue")
-    ax_grid.set_xlabel("Ours minus the reference [thousandths of a dB]")
-    ax_grid.set_ylabel("Grid points")
-    ax_grid.set_title(f"SEL at {len(grid)} grid points")
-
-    example = on_grid["JETWDC"]
-    picture = ax_map.scatter(example["x"] / 1000, example["y"] / 1000, c=example["ours"], s=6, cmap="viridis")
-    path = reference_segments("JETWDC")
-    ax_map.plot(path["x1"] / 1000, path["y1"] / 1000, "r.-", ms=4, lw=1, label="the flight's segments")
-    ax_map.set_xlim(-3, 15)
-    ax_map.set_ylim(-14, 6)
-    ax_map.set_aspect("equal")
-    ax_map.set_xlabel("km")
-    ax_map.set_ylabel("km")
-    ax_map.set_title("JETWDC: our SEL at the points of its grid")
-    ax_map.legend(loc="upper right")
-    fig.colorbar(picture, ax=ax_map, label="SEL [dB]", shrink=0.6)
-
-    fig.suptitle("Our calculation against the reference cases of ECAC Doc 29, 5th edition, Volume 3 Part 1")
-    fig.tight_layout()
+    fig, axes = plt.subplots(1, 3, figsize=(16, 9), sharex=True, sharey=True, layout="constrained")
+    for ax, (callsign, (sel, _)) in zip(axes, footprints.items()):
+        picture = ax.contourf(grid.x / 1000, grid.y / 1000, sel, levels=LEVELS, cmap="YlOrRd", extend="max")
+        segments = movements[callsign].segments
+        ax.plot(segments["x1"] / 1000, segments["y1"] / 1000, color="black", lw=0.8)
+        ax.plot(stations["x"] / 1000, stations["y"] / 1000, "^", color="tab:blue", ms=6)
+        for name, station in stations.iterrows():
+            ax.annotate(name, (station["x"] / 1000, station["y"] / 1000), xytext=(6, -3),
+                        textcoords="offset points", fontsize=8)
+        aircraft = movements[callsign].aircraft.acft_id
+        ax.set_title(f"{callsign}, {movements[callsign].kind} (as an ANP {aircraft})")
+        ax.set_xlabel("km east of the airport's reference point")
+        ax.set_aspect("equal")
+    axes[0].set_xlim(grid.x[0] / 1000, grid.x[-1] / 1000)
+    axes[0].set_ylim(grid.y[0] / 1000, grid.y[-1] / 1000)
+    axes[0].set_ylabel("km north")
+    fig.colorbar(picture, ax=axes, label="SEL [dB]", shrink=0.7)
+    fig.suptitle("Three footprints, 2 December 2026. Data: ECAC Doc 29, EASA ANP database v2.3; "
+                 "contains data from adsb.lol, ODbL")
     Path("plots").mkdir(exist_ok=True)
-    fig.savefig("plots/11-checking-against-doc-29.png", dpi=150)
-    print("Saved plots/11-checking-against-doc-29.png")
+    fig.savefig("plots/12-a-grid-of-listeners.png", dpi=130)
+    print("Saved plots/12-a-grid-of-listeners.png")
