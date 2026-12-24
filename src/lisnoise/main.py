@@ -4,109 +4,114 @@ import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
 
-from lisnoise.comparison import (FAST_S, SLOW_S, average_pass, by_type, compare_day, sampling_error, seen_from,
-                                 smooth_pass, within_groups)
+from lisnoise.anp import OUR_TYPES
+from lisnoise.comparison import compare_day
 from lisnoise.day import load_day
-from lisnoise.event import movement_levels
-from lisnoise.exposure import DAY_S, average_level
-from lisnoise.measured import FLIGHTS_FILE, LEVELS_FILE, TERRACE, TERRACE_ELEVATION_M, load_heard, load_levels
+from lisnoise.exposure import DAY_S, average_level, levels_at
+from lisnoise.measured import FLIGHTS_FILE, LEVELS_FILE, load_heard, load_levels
+from lisnoise.periods import penalty_weights, period_of
+from lisnoise.stations import load_stations
+from lisnoise.tuning import bootstrap, fit_corrections, measure_landings, rms
 
 DATE = "2026-12-02"
 POINTS_FILE = Path("data/lppt-2026-12-02.parquet")
 RUNWAYS_FILE = Path("data/runways.csv")
 METAR_FILE = Path("data/metar-lppt-2026-12-02.csv")
 
-TYPICAL_HEIGHT_M, TYPICAL_SPEED = 108, 69  # of an arrival over the terrace: metres, m/s
-
 
 def main() -> None:
+    # 1. The test: our day, as in lesson 18. We only take the *predictions* from it for now.
     day = load_day(POINTS_FILE, RUNWAYS_FILE, METAR_FILE)
-    levels = load_levels(LEVELS_FILE, DATE)
-    table = compare_day(day, levels, load_heard(FLIGHTS_FILE, DATE))
+    heard = load_heard(FLIGHTS_FILE, DATE)
+    test = compare_day(day, load_levels(LEVELS_FILE, DATE), heard)
+    typical = test.groupby("type")["predicted"].median()
+    print(f"typical predictions for {len(typical)} types; the flights of a type scatter around theirs "
+          f"by {rms(test['predicted'] - test['type'].map(typical)):.1f} dB")
 
-    # 1. All of them together.
-    residual, flat = table["residual"], table["predicted_flat"] - table["measured"]
-    print(f"{len(table)} civil arrivals, SEL predicted − measured:")
-    print(f"  as in our maps, on flat ground:  mean {flat.mean():+.2f} dB, standard deviation {flat.std():.2f} dB")
-    print(f"  with the terrace's own height:   mean {residual.mean():+.2f} dB, "
-          f"standard deviation {residual.std():.2f} dB")
-    print(f"  now {(residual.abs() < 3).mean():.0%} are within 3 dB; the energy of all of them together: "
-          f"{average_level(table['predicted'], DAY_S) - average_level(table['measured'], DAY_S):+.2f} dB")
-    lamax = table["predicted_max"] - table["lafmax"]
-    print(f"LAmax predicted (SLOW) − measured (FAST): mean {lamax.mean():+.2f} dB, "
-          f"standard deviation {lamax.std():.2f} dB")
-    fast, sel = smooth_pass(TYPICAL_HEIGHT_M, TYPICAL_SPEED, FAST_S)
-    slow, _ = smooth_pass(TYPICAL_HEIGHT_M, TYPICAL_SPEED, SLOW_S)
-    print(f"  FAST − SLOW for a smooth pass: {fast - slow:.1f} dB")
-    print(f"  maximum − SEL: smooth pass, FAST {fast - sel:.1f}; model {(table['predicted_max'] - table['predicted']).mean():.1f}; "
-          f"measured {(table['lafmax'] - table['measured']).mean():.1f} dB")
+    # 2. The training: the other nine days.
+    landings = measure_landings(FLIGHTS_FILE, LEVELS_FILE, "2026-12-01", "2026-12-10")
+    landings = landings[landings["date"] != DATE]
+    names = heard.assign(type=heard["icao"].map(test.set_index("icao")["type"].to_dict()))  # what they call our types
+    names = names.dropna(subset="type").groupby("aircraft_type")["type"].agg(lambda types: types.mode()[0])
+    train = landings[landings["good"]].assign(type=landings["name"].map(names)).dropna(subset="type")
+    train = train.assign(residual=train["type"].map(typical) - train["measured"])
+    print(f"{len(landings)} landings on {landings['date'].nunique()} other days, {(~landings['good']).sum()} measured badly, "
+          f"{len(train)} of a type that we have a prediction for")
+    print("mean residual of each day:", " ".join(f"{r:+.1f}" for r in train.groupby("date")["residual"].mean()))
 
-    # 2. Where does the scatter come from?
-    inside = within_groups(residual, table["type"])
-    sampling = sampling_error(levels, table["time"])
-    print(f"\nstandard deviation of the residuals inside a type: {inside:.2f} dB; "
-          f"the station's one reading per second explains {sampling:.2f}, which leaves "
-          f"{np.sqrt(inside**2 - sampling**2):.2f}")
+    # 3. Three ways to correct, from simple to complicated.
+    overall = train["residual"].mean()
+    types = fit_corrections(train["residual"], train["type"])
+    aircraft = fit_corrections(train["residual"], train["icao"])
+    corrections = {
+        "nothing": lambda table: 0.0 * table["predicted"],
+        "one number": lambda table: 0.0 * table["predicted"] + overall,
+        "every type": lambda table: table["type"].map(types["correction"]).fillna(overall),
+        "every aircraft": lambda table: table["icao"].map(train.groupby("icao")["residual"].mean()).fillna(
+            table["type"].map(types["correction"])).fillna(overall),
+    }
+    train = train.assign(predicted=train["type"].map(typical))
+    print(f"\n{'correction':15s} numbers   error on the nine days   error on {DATE}   (rms, dB)")
+    sizes = {"nothing": 0, "one number": 1, "every type": len(types), "every aircraft": len(aircraft)}
+    errors = {}
+    for name, correction in corrections.items():
+        errors[name] = test["residual"] - correction(test)
+        print(f"{name:15s} {sizes[name]:7d} {rms(train['residual'] - correction(train)):15.2f} {rms(errors[name]):25.2f}")
+    paired = pd.DataFrame(errors).assign(flight=test["flight"])
+    for better, worse in [("one number", "nothing"), ("every type", "one number"), ("every aircraft", "every type")]:
+        low, high = bootstrap(paired, "flight", lambda rows: rms(rows[better]) - rms(rows[worse]))
+        print(f"  {better} instead of {worse}: {rms(errors[better]) - rms(errors[worse]):+.2f} dB ({low:+.2f} to {high:+.2f})")
 
-    # 3. Type by type.
-    types = by_type(table)
-    print("\nmean SEL at the terrace [dB(A)], types with two or more flights")
-    print(types[types["flights"] >= 2].round(1).to_string())
+    # 4. The types, relative to the average aircraft.
+    shown = types[types["size"] >= 15].index
+    low, high = bootstrap(train, "date", lambda rows: (rows.groupby("type")["residual"].mean().reindex(shown)
+                                                       - rows["residual"].mean()).to_numpy())
+    relative = pd.DataFrame({"landings": types.loc[shown, "size"], "too loud by": types.loc[shown, "mean"] - overall,
+                             "from": low, "to": high,
+                             "on our day": test.groupby("type")["residual"].mean() - test["residual"].mean()},
+                            index=shown).sort_values("too loud by")
+    print("\nthe model's error, compared with the average aircraft [dB]")
+    print(relative.round(1).to_string())
+    freight = landings[landings["good"] & landings["name"].eq("ATR 72 500F")]["measured"]
+    neo = train.loc[train["type"] == "A20N", "measured"]
+    print(f"SEL of {len(freight)} landings of an ATR 72: {freight.mean():.1f} dB (we predict 95.0 for SWT131), "
+          f"of {len(neo)} A320neos: {neo.mean():.1f} (we predict {typical['A20N']:.1f})")
 
-    # 4. The odd one out in lesson 16.
-    below = day.ends["02"].elevation_m - TERRACE_ELEVATION_M
-    swt = seen_from(day.movement(day.find("SWT131")), below)
-    print(f"\nSWT131, an ATR 72: we predict an SEL of {float(movement_levels(swt, *TERRACE)[0]):.1f} dB")
-    month = pd.read_csv(FLIGHTS_FILE, low_memory=False)
-    month = month[month["heading_deg"].between(10, 35)]  # landing on runway 02, not taking off from 20
-    for name in ("ATR 72 500F", "Airbus A320neo"):
-        peaks = month.loc[month["aircraft_type"] == name, "spl_db"]
-        print(f"  measured LAFmax of {len(peaks):3d} {name:14s} landings in December: median {peaks.median():.1f} dB")
+    # 5. What would it change in the city?
+    stations, moves = load_stations(), day.moves
+    civil = ~moves["military"].to_numpy()
+    weights = civil * penalty_weights(period_of(moves["time"]))
+    sel = levels_at(day.all_movements(), stations)[0].to_numpy()
+    kinds = moves["icao"].map(OUR_TYPES).fillna(moves["type"])
+    change = -(kinds.map(types["correction"]) - overall).fillna(0.0).where(moves["kind"] == "arrival", 0.0)
+    table = pd.DataFrame({"Lden": average_level(sel, DAY_S, weights),
+                          "types corrected": average_level(sel + change.to_numpy()[:, None], DAY_S, weights)},
+                         index=stations.index)
+    print("\nLden of our day [dB], and with the relative corrections of the types on every landing")
+    print(table.assign(change=table["types corrected"] - table["Lden"]).round(2).to_string())
 
-    # 5. The shape of a pass.
-    seconds = np.arange(-15, 15.01, 0.25)
-    shape = average_pass(levels, table["time"], seconds)
-    before = seconds <= 0
-    print(f"\n{100 * np.trapezoid(shape[before], seconds[before]):.0f} % of the measured energy comes before the "
-          f"aircraft is overhead")
-
-    fig, (ax_all, ax_types, ax_shape) = plt.subplots(1, 3, figsize=(18, 7), layout="constrained")
-    big = table["type"].isin(["A332", "A333", "A339", "B762", "B764", "B772", "B77W", "A306"])
-    boeing_787 = table["type"].isin(["B788", "B789", "B78X"])
-    for chosen, name, colour in [(~big & ~boeing_787, "one aisle", "tab:blue"), (big, "two aisles", "tab:orange"),
-                                 (boeing_787, "Boeing 787", "tab:red")]:
-        ax_all.scatter(table["measured"][chosen], table["predicted"][chosen], s=14, color=colour, label=name)
-    ends = np.array([83, 105])
-    ax_all.plot(ends, ends, color="black", lw=1)
-    ax_all.fill_between(ends, ends - 3, ends + 3, color="grey", alpha=0.15, label="±3 dB")
-    ax_all.set_aspect("equal")
-    ax_all.set_xlabel("measured SEL [dB(A)]")
-    ax_all.set_ylabel("predicted SEL [dB(A)]")
-    ax_all.set_title(f"{len(table)} arrivals")
-    ax_all.legend()
-
-    shown = types[types["flights"] >= 2][::-1]
-    ax_types.errorbar(shown["residual"], np.arange(len(shown)), xerr=shown["uncertainty"], fmt="o", capsize=3)
-    ax_types.set_yticks(np.arange(len(shown)), [f"{name} ({n})" for name, n in shown["flights"].items()])
+    fig, (ax_types, ax_errors) = plt.subplots(1, 2, figsize=(15, 7), layout="constrained")
+    at = np.arange(len(relative))
+    ax_types.errorbar(relative["too loud by"], at, fmt="o", capsize=3, label="nine other days, 95 % interval",
+                      xerr=[relative["too loud by"] - relative["from"], relative["to"] - relative["too loud by"]])
+    ax_types.plot(relative["on our day"], at, "x", color="tab:red", label="our day, never used for this")
     ax_types.axvline(0, color="black", lw=1)
-    ax_types.axvline(residual.mean(), color="tab:blue", ls=":", label="mean of all flights")
-    ax_types.set_xlabel("predicted − measured SEL [dB], with 95 % intervals")
-    ax_types.set_title("Too quiet  ←  the model is  →  too loud")
-    ax_types.legend()
-
-    ax_shape.plot(seconds, 10 * np.log10(shape / shape.max()), color="tab:blue", label="measured, the average pass")
-    smooth = 1 / (TYPICAL_HEIGHT_M**2 + (TYPICAL_SPEED * seconds) ** 2)
-    ax_shape.plot(seconds, 10 * np.log10(smooth / smooth.max()), color="grey", ls="--", label="a simple steady source")
-    ax_shape.axvline(0, color="black", lw=0.8)
-    ax_shape.set_ylim(-45, 2)
-    ax_shape.set_xlabel("seconds after the closest approach")
-    ax_shape.set_ylabel("dB below the maximum")
-    ax_shape.set_title("The terrace faces south")
-    ax_shape.legend(loc="lower center")
-    for ax in (ax_all, ax_types, ax_shape):
+    ax_types.set_yticks(at, [f"{name} ({n})" for name, n in relative["landings"].items()])
+    ax_types.set_xlabel("model − measurement, compared with the average aircraft [dB]")
+    ax_types.set_title("Do the errors of a type repeat?")
+    bins = np.arange(-9, 9.1, 0.5)
+    for name, colour in [("nothing", "grey"), ("one number", "tab:orange"), ("every type", "tab:blue")]:
+        ax_errors.hist(errors[name], bins=bins, histtype="step", lw=2, color=colour,
+                       label=f"{name}: {rms(errors[name]):.2f} dB")
+    ax_errors.axvline(0, color="black", lw=1)
+    ax_errors.set_xlabel("predicted − measured SEL [dB]")
+    ax_errors.set_ylabel("flights")
+    ax_errors.set_title(f"{DATE}, corrected with what the other days say")
+    for ax in (ax_types, ax_errors):
+        ax.legend()
         ax.grid(alpha=0.3)
-    fig.suptitle("Predicted and measured, 2 December 2026. Data: ECAC Doc 29, EASA ANP database v2.3; "
+    fig.suptitle("Tuning, and testing it on another day. Data: ECAC Doc 29, EASA ANP database v2.3; "
                  "Lisbon Finals (lisbonfinals.com), CC BY 4.0; contains data from adsb.lol, ODbL")
     Path("plots").mkdir(exist_ok=True)
-    fig.savefig("plots/18-predicted-and-measured.png", dpi=120)
-    print("Saved plots/18-predicted-and-measured.png")
+    fig.savefig("plots/19-tuning.png", dpi=120)
+    print("Saved plots/19-tuning.png")
