@@ -5,92 +5,85 @@ import numpy as np
 import pandas as pd
 
 from lisnoise.day import load_day
-from lisnoise.exposure import DAY_S, average_level, levels_at, number_above
+from lisnoise.exposure import DAY_S, average_level, levels_at
 from lisnoise.footprints import load_footprints
 from lisnoise.grid import LISBON
-from lisnoise.periods import LOCAL_TIME
+from lisnoise.periods import PERIODS, hours_of, lden, penalty_weights, period_of
 from lisnoise.stations import load_stations
 
 POINTS_FILE = Path("data/lppt-2026-12-02.parquet")
 RUNWAYS_FILE = Path("data/runways.csv")
 METAR_FILE = Path("data/metar-lppt-2026-12-02.csv")
 
-LEVELS = np.arange(40, 81, 5)  # dB, the colours of the map
-FAR_M = 8000  # where an airport's map shouldn't have any hot spots
+# The limits for "mixed zones" (homes and shops) in Portugal's noise law, Decree-Law 9/2007, article 11.
+LIMITS = {"Lden": 65, "Ln": 55}
+COLOURS = {"day": "gold", "evening": "tab:orange", "night": "midnightblue"}
+
+
+def by_period(sel, periods: np.ndarray, civil: np.ndarray) -> dict[str, np.ndarray]:
+    """Ld, Le, Ln, and the Lden they make, for a map or for a list of places."""
+    levels = {name: average_level(sel, hours_of(name) * 3600, civil & (periods == name)) for name in PERIODS}
+    return {"Ld": levels["day"], "Le": levels["evening"], "Ln": levels["night"],
+            "Lden": lden(levels["day"], levels["evening"], levels["night"])}
 
 
 def main() -> None:
     day = load_day(POINTS_FILE, RUNWAYS_FILE, METAR_FILE)
     grid, stations, moves = LISBON, load_stations(), day.moves
     movements = day.all_movements()
-    sel, lamax = load_footprints(movements, grid)
-
-    # 1. Everything that flew.
-    everything = average_level(sel, DAY_S)
-    print(f"{len(moves)} movements, LAeq over 24 hours: up to {everything.max():.1f} dB")
-    x, y = np.meshgrid(grid.x, grid.y)
-    far = np.where(np.hypot(x, y) > FAR_M, everything, -np.inf)
-    row, column = np.unravel_index(far.argmax(), grid.shape)
-    print(f"the loudest place over {FAR_M / 1000:.0f} km from the airport: {far.max():.1f} dB "
-          f"at x = {grid.x[column] / 1000:.1f} km, y = {grid.y[row] / 1000:.1f} km. Who was it?")
-    for i in np.argsort(sel[:, row, column])[::-1][:3]:
-        move = moves.iloc[i]
-        print(f"  {move['callsign']:8s} {move['type']:4s} {move['registration']:7s} {move['kind']:9s} "
-              f"{move['time']:%H:%M}  SEL {sel[i, row, column]:5.1f} dB")
-
-    # 2. Without the military ones, like the official map.
+    sel, _ = load_footprints(movements, grid)
     civil = ~moves["military"].to_numpy()
-    print(f"\nwithout {moves['military'].sum()} military movements: {civil.sum()}")
-    laeq = average_level(sel, DAY_S, civil)
-    station_sel, station_lamax = levels_at(movements, stations)
-    table = pd.DataFrame({
-        "LAeq,24h": average_level(station_sel.to_numpy(), DAY_S, civil),
-        "from arrivals": average_level(station_sel.to_numpy(), DAY_S, civil & (moves["kind"] == "arrival")),
-        "from departures": average_level(station_sel.to_numpy(), DAY_S, civil & (moves["kind"] == "departure")),
-        "N70": number_above(station_lamax.to_numpy(), 70, civil),
-    }, index=stations.index)
+    periods = period_of(moves["time"])
+
+    # 1. At the stations.
+    station_sel = levels_at(movements, stations)[0].to_numpy()
+    table = pd.DataFrame(by_period(station_sel, periods.to_numpy(), civil), index=stations.index)
+    table["LAeq,24h"] = average_level(station_sel, DAY_S, civil)
+    weights = penalty_weights(periods)
+    table["Lden again"] = average_level(station_sel, DAY_S, civil * weights)
     print(table.round(1).to_string())
 
-    # 3. Who makes the noise?
-    energy = pd.DataFrame({
-        "type": moves["type"].fillna("?").to_numpy(),
-        "flights": civil / civil.sum(),
-        "Camarate": civil * 10 ** (station_sel["Camarate"] / 10),
-        "Cid. Univ.": civil * 10 ** (station_sel["Cidade Universitária"] / 10),
-    }).groupby("type").sum()
-    share = 100 * energy / energy.sum()
-    print("\npercent of the flights, and of the sound energy at two stations:")
-    print(share.sort_values("Camarate", ascending=False).head(8).round(1).to_string())
-    loudest = np.sort(civil * 10 ** (station_sel["Camarate"] / 10))[::-1]
-    half = np.searchsorted(loudest.cumsum(), loudest.sum() / 2) + 1
-    print(f"half of the energy at Camarate comes from {half} of {civil.sum()} flights")
+    # 2. How much of it comes from each period?
+    name = "Cidade Universitária"
+    energy = 10 ** (station_sel[:, stations.index.get_loc(name)] / 10)
+    shares = pd.DataFrame({"hours": [hours_of(period) for period in PERIODS]}, index=list(PERIODS))
+    for column, amount in {"flights": civil * 1.0, "LAeq": civil * energy, "Lden": civil * energy * weights}.items():
+        shares[column] = pd.Series(amount).groupby(periods.to_numpy()).sum()
+    shares = 100 * shares / shares.sum()
+    print(f"\npercent of each period, for {name}:")
+    print(shares.round(1).to_string())
 
-    fig, (ax_all, ax_civil, ax_hours) = plt.subplots(1, 3, figsize=(17, 9), layout="constrained")
-    for ax, values, title in [(ax_all, everything, f"all {len(moves)} movements"),
-                              (ax_civil, laeq, f"the {civil.sum()} civil movements")]:
-        picture = ax.contourf(grid.x / 1000, grid.y / 1000, values, levels=LEVELS, cmap="YlOrRd", extend="max")
+    # 3. The maps.
+    maps = by_period(sel, periods.to_numpy(), civil)
+    print()
+    for metric, limit in LIMITS.items():
+        for level in (limit - 10, limit):
+            print(f"{metric} over {level} dB: {(maps[metric] > level).sum() * grid.cell_km2:5.1f} km2")
+
+    fig, axes = plt.subplots(1, 3, figsize=(17, 9), layout="constrained", width_ratios=[1, 1, 0.8])
+    for ax, (metric, limit) in zip(axes, LIMITS.items()):
+        levels = np.arange(limit - 20, limit + 16, 5)
+        picture = ax.contourf(grid.x / 1000, grid.y / 1000, maps[metric], levels=levels, cmap="YlOrRd", extend="max")
+        ax.contour(grid.x / 1000, grid.y / 1000, maps[metric], levels=[limit], colors="black", linewidths=1.5)
         ax.plot(stations["x"] / 1000, stations["y"] / 1000, "^", color="tab:blue", ms=6)
         ax.set_aspect("equal")
-        ax.set_title(f"LAeq,24h of {title}")
+        ax.set_title(f"{metric} (black: {limit} dB, the limit for mixed zones)")
         ax.set_xlabel("km east of the airport's reference point")
-    ax_all.set_ylabel("km north")
-    fig.colorbar(picture, ax=[ax_all, ax_civil], label="LAeq,24h [dB]", shrink=0.7)
+        fig.colorbar(picture, ax=ax, label=f"{metric} [dB]", shrink=0.6)
+    axes[0].set_ylabel("km north")
 
-    hours = moves["time"].dt.tz_convert(LOCAL_TIME).dt.hour.to_numpy()
-    for name, colour in [("Camarate", "tab:orange"), ("Cidade Universitária", "tab:blue")]:
-        by_hour = [average_level(station_sel[name].to_numpy(), 3600, civil & (hours == h)) for h in range(24)]
-        by_hour = np.maximum(by_hour, 0)  # an hour without flights is -inf, which can't be drawn
-        ax_hours.stairs(by_hour, np.arange(25), baseline=None, color=colour, lw=2, label=name)
-        ax_hours.axhline(table.loc[name, "LAeq,24h"], ls=":", color=colour, label="its average over 24 hours")
-    ax_hours.set_ylim(40, 80)
-    ax_hours.set_xlim(0, 24)
-    ax_hours.set_xticks(range(0, 25, 3))
-    ax_hours.set_xlabel("hour of the day in Lisbon")
-    ax_hours.set_ylabel("LAeq of the hour [dB]")
-    ax_hours.set_title("Hour by hour")
-    ax_hours.legend(loc="lower right")
+    bottom = np.zeros(len(shares.columns))
+    for period, row in shares.iterrows():
+        axes[2].bar(shares.columns, row, bottom=bottom, color=COLOURS[period], label=period)
+        for i, (value, start) in enumerate(zip(row, bottom)):
+            axes[2].text(i, start + value / 2, f"{value:.0f}", ha="center", va="center",
+                         color="white" if period == "night" else "black")
+        bottom += row.to_numpy()
+    axes[2].set_ylabel("percent")
+    axes[2].set_title(f"{name}: what counts when")
+    axes[2].legend(loc="upper center", ncols=3, bbox_to_anchor=(0.5, -0.05))
     fig.suptitle("Aircraft noise, 2 December 2026. Data: ECAC Doc 29, EASA ANP database v2.3; "
                  "contains data from adsb.lol, ODbL")
     Path("plots").mkdir(exist_ok=True)
-    fig.savefig("plots/13-a-whole-day.png", dpi=130)
-    print("Saved plots/13-a-whole-day.png")
+    fig.savefig("plots/14-lden.png", dpi=130)
+    print("Saved plots/14-lden.png")
