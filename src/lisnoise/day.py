@@ -54,9 +54,18 @@ class Day:
         segments = build_segments(subdivide(profile), *track)
         return Movement(move["kind"], aircraft, proxy, air, profile, segments)
 
+    def all_movements(self) -> list[Movement]:
+        """Every movement, in the order of the rows of `moves`."""
+        return [self.movement(flight) for flight in self.moves.index]
+
     def find(self, callsign: str) -> int:
         """The flight number of a callsign."""
         return self.moves.index[self.moves["callsign"] == callsign][0]
+
+
+def is_military(registrations: pd.Series) -> pd.Series:
+    """Portuguese Air Force aircraft carry a serial number, like 16805, instead of letters like CS-TUA."""
+    return registrations.str.fullmatch(r"\d+", na=False)
 
 
 def load_day(points_file: Path, runways_file: Path, metar_file: Path) -> Day:
@@ -66,6 +75,10 @@ def load_day(points_file: Path, runways_file: Path, metar_file: Path) -> Day:
     flying = number_flights(points)
     flights = classify_flights(flying, ends)
     moves = flights[flights["kind"].isin(["arrival", "departure"])]
+    moves = moves.assign(
+        time=moves["end"].where(moves["kind"] == "arrival", moves["start"]),  # when it's at the runway
+        military=is_military(moves["registration"]),
+    )
     flying = add_qnh(flying[flying["flight"].isin(moves.index)], metars)
 
     ground = points[points["on_ground"]].sort_values("time")
