@@ -1,114 +1,84 @@
 from pathlib import Path
 
 import matplotlib.pyplot as plt
-import numpy as np
+import pandas as pd
 
-from lisnoise.airport import RunwayEnd
-from lisnoise.day import load_day
-from lisnoise.event import (
-    installation_effect,
-    lateral_attenuation,
-    movement_levels,
-    segment_terms,
-    start_of_roll_directivity,
+from lisnoise.reference import (
+    all_cases,
+    compare_grid,
+    compare_receptors,
+    compare_segments,
+    reference_segments,
+    rms,
 )
-from lisnoise.motion import on_runway
 
-POINTS_FILE = Path("data/lppt-2026-12-02.parquet")
-RUNWAYS_FILE = Path("data/runways.csv")
-METAR_FILE = Path("data/metar-lppt-2026-12-02.csv")
-
-LANDING, TAKE_OFF = "TAP15NC", "TAP16LN"  # two A320neos
-LISTENERS = [  # flight, name, metres past the threshold of runway 02, metres to the right of it
-    (LANDING, "under the approach", -4000, 0),
-    (LANDING, "1 km to the side", -4000, 1000),
-    (TAKE_OFF, "beside the runway", 800, 300),
-    (TAKE_OFF, "behind, at 45°", -350, 350),
-    (TAKE_OFF, "under the climb", 5000, 0),
-]
-TERMS = ["distance", "power", "elevation", "baseline", "speed", "installation", "lateral", "fraction",
-         "start_of_roll", "SEL"]
-
-
-def place(end: RunwayEnd, past_threshold_m, right_m) -> tuple:
-    """The x, y of a listener, given along and across the runway."""
-    angle = np.radians(end.heading)
-    x, y = on_runway(end, past_threshold_m)
-    return x + right_m * np.cos(angle), y - right_m * np.sin(angle)
+AIM_DB = 0.01  # Volume 3, §4.3: what the RMS difference should be reduced to
 
 
 def main() -> None:
-    day = load_day(POINTS_FILE, RUNWAYS_FILE, METAR_FILE)
-    runway = day.ends["02"]
-    movements = {callsign: day.movement(day.find(callsign)) for callsign in (LANDING, TAKE_OFF)}
+    cases = all_cases()
+    at_receptors = {case: compare_receptors(case) for case in cases}
+    on_grid = {case: compare_grid(case) for case in cases}
 
-    fig = plt.figure(figsize=(16, 11))
-    ax_segments, ax_across, ax_terms = (fig.add_subplot(2, 2, i) for i in (1, 2, 3))
-    ax_round = fig.add_subplot(2, 2, 4, projection="polar")
+    # 1. Every case, at the receptors and on the grid.
+    print("            receptors (table B-1)    grid (table B-3)")
+    print("case    segm.   n  largest diff.      n     RMS  largest diff.")
+    for case in cases:
+        points, grid = at_receptors[case], on_grid[case]
+        d_points, d_grid = points["ours"] - points["reference"], grid["ours"] - grid["reference"]
+        print(f"{case} {len(reference_segments(case)):6d} {len(points):3d} {d_points.abs().max():14.4f} "
+              f"{len(grid):6d} {rms(d_grid):7.4f} {d_grid.abs().max():14.4f}  "
+              f"{'ok' if rms(d_grid) <= AIM_DB else 'NOT OK'}")
+    points = pd.concat(at_receptors)
+    grid = pd.concat(on_grid)
+    differences = points["ours"] - points["reference"]
+    d_grid = grid["ours"] - grid["reference"]
+    same = (points["ours"].round(2) == points["reference"]).sum()
+    print(f"all {len(points)} receptors: mean {differences.abs().mean():.4f} dB, "
+          f"largest {differences.abs().max():.4f} dB; {same} the same when rounded to 0.01 dB")
+    print(f"all {len(grid)} grid points: RMS {rms(d_grid):.4f} dB, largest {d_grid.abs().max():.4f} dB")
 
-    # 1. The levels, and the loudest segment's terms.
-    print("flight   listener              SEL  LAmax  difference")
-    breakdown = []
-    for callsign, name, past, right in LISTENERS:
-        movement = movements[callsign]
-        x, y = place(runway, past, right)
-        sel, lamax = movement_levels(movement, x, y)
-        print(f"{callsign}  {name:19s} {sel:5.1f}  {lamax:5.1f}  {sel - lamax:10.1f}")
-        terms = segment_terms(movement.segments, movement.aircraft.curves(movement.kind),
-                              movement.aircraft.mounting, movement.kind, x, y)
-        loudest = terms["SEL"].argmax()
-        breakdown.append([terms[term][loudest] for term in TERMS])
-        if callsign == LANDING:
-            middle = (movement.segments["s1"] + movement.segments["s2"]) / 2000
-            ax_segments.plot(middle, terms["SEL"], "o-", ms=4, label=f"{name}: {sel:.1f} dB in all")
+    # 2. Every term of every segment.
+    segments = pd.concat({(case, receptor): compare_segments(case, receptor)
+                          for case in cases for receptor in at_receptors[case].index})
+    print(f"\nall {len(segments)} segments (table B-2), largest difference of each term:")
+    for term, difference in segments.abs().max().items():
+        unit = {"distance": "m", "power": "lb or %", "elevation": "°"}.get(term, "dB")
+        where = segments[term].abs().idxmax()
+        print(f"  {term:13s} {difference:8.4f} {unit:7s}  ({where[0]}, {where[1]}, segment {where[2] + 1})")
 
-    print("\nthe loudest segment, term by term:")
-    print(f"{'':14s}" + "".join(f"{name.split(',')[0]:>20s}" for _, name, _, _ in LISTENERS))
-    for term, values in zip(TERMS, np.array(breakdown).T):
-        print(f"{term:14s}" + "".join(f"{value:20.1f}" for value in values))
+    fig, axes = plt.subplots(1, 3, figsize=(18, 6))
+    ax_points, ax_grid, ax_map = axes
+    for i, case in enumerate(cases):
+        d = at_receptors[case]["ours"] - at_receptors[case]["reference"]
+        ax_points.plot([i] * len(d), d * 1000, "o", ms=5, alpha=0.6, color="tab:blue")
+    ax_points.set_xticks(range(len(cases)), cases, rotation=60)
+    ax_points.set_ylim(-12, 12)
+    ax_points.axhspan(-5, 5, color="lightgrey", zorder=0, label="invisible after rounding to 0.01 dB")
+    ax_points.set_ylabel("Ours minus the reference [thousandths of a dB]")
+    ax_points.set_title("SEL at the receptors")
+    ax_points.legend()
 
-    # 2. Across the flight path.
-    right = np.linspace(-3000, 3000, 241)
-    for callsign, past, colour in [(LANDING, -4000, "tab:blue"), (TAKE_OFF, 5000, "tab:orange")]:
-        sel, lamax = movement_levels(movements[callsign], *place(runway, past, right))
-        ax_across.plot(right, sel, color=colour, label=f"{callsign}, SEL")
-        ax_across.plot(right, lamax, "--", color=colour, label=f"{callsign}, LAmax")
-        print(f"{callsign}: SEL above 80 dB over a width of {(sel > 80).mean() * 6000:.0f} m")
+    ax_grid.hist(d_grid * 1000, bins=60, color="tab:blue")
+    ax_grid.set_xlabel("Ours minus the reference [thousandths of a dB]")
+    ax_grid.set_ylabel("Grid points")
+    ax_grid.set_title(f"SEL at {len(grid)} grid points")
 
-    # 3. All around the start of the take-off roll.
-    around = np.radians(np.arange(0, 361, 2))
-    x, y = place(runway, 700 * np.cos(around), 700 * np.sin(around))
-    ax_round.plot(around, movement_levels(movements[TAKE_OFF], x, y)[0], color="tab:orange")
-    ax_round.set_theta_zero_location("N")
-    ax_round.set_theta_direction(-1)
-    ax_round.set_rlim(50, 100)
-    ax_round.set_title(f"{TAKE_OFF}: SEL [dB] 700 m from the threshold (up: the way it takes off)")
+    example = on_grid["JETWDC"]
+    picture = ax_map.scatter(example["x"] / 1000, example["y"] / 1000, c=example["ours"], s=6, cmap="viridis")
+    path = reference_segments("JETWDC")
+    ax_map.plot(path["x1"] / 1000, path["y1"] / 1000, "r.-", ms=4, lw=1, label="the flight's segments")
+    ax_map.set_xlim(-3, 15)
+    ax_map.set_ylim(-14, 6)
+    ax_map.set_aspect("equal")
+    ax_map.set_xlabel("km")
+    ax_map.set_ylabel("km")
+    ax_map.set_title("JETWDC: our SEL at the points of its grid")
+    ax_map.legend(loc="upper right")
+    fig.colorbar(picture, ax=ax_map, label="SEL [dB]", shrink=0.6)
 
-    angles = np.linspace(0, 90, 181)
-    ax_terms.plot(angles, -lateral_attenuation(angles, 1000), label="lateral attenuation, 1 km to the side")
-    ax_terms.plot(angles, installation_effect(angles, "Wing"), label="installation, engines under the wings")
-    ax_terms.plot(angles, installation_effect(angles, "Fuselage"), label="installation, engines at the tail")
-    ax_terms.plot(angles, start_of_roll_directivity(90 + angles, 500, "Wing"), ":",
-                  label="start of roll (angle beyond 90°)")
-    ax_terms.set_xlabel("Angle [°]: above the horizon; for the start of roll, from the side towards the tail")
-    ax_terms.set_ylabel("Correction [dB]")
-    ax_terms.set_title("What the curves don't know")
-    ax_terms.legend(loc="lower center")
-
-    ax_segments.set_xlim(-20, 1.5)
-    ax_segments.set_ylim(20, 90)
-    ax_segments.set_xlabel("km from touchdown (middle of the segment)")
-    ax_segments.set_ylabel("SEL of the segment [dB]")
-    ax_segments.set_title(f"{LANDING}: every segment's share, 4 km before the threshold")
-    ax_segments.legend(loc="lower center")
-    ax_across.set_xlabel("m to the right of the centre line")
-    ax_across.set_ylabel("Level [dB]")
-    ax_across.set_title("4 km before the threshold (landing), 5 km past it (take-off)")
-    ax_across.legend()
-
-    fig.suptitle("One flight, one listener. Data: ECAC Doc 29, EASA ANP database v2.3; "
-                 "contains data from adsb.lol, ODbL")
+    fig.suptitle("Our calculation against the reference cases of ECAC Doc 29, 5th edition, Volume 3 Part 1")
     fig.tight_layout()
     Path("plots").mkdir(exist_ok=True)
-    fig.savefig("plots/10-one-flight-one-listener.png", dpi=150)
-    print("Saved plots/10-one-flight-one-listener.png")
+    fig.savefig("plots/11-checking-against-doc-29.png", dpi=150)
+    print("Saved plots/11-checking-against-doc-29.png")
