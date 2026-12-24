@@ -54,5 +54,5 @@ def test_proxies():
     proxies = load_proxies()
     assert proxies["A320"] == Proxy("A320-232", 2.3, 2.2, "EASA")  # the larger of its two variants
     assert proxies["A339"].source == "ours"
-    assert find_proxy("4403a7", "C172") == proxies["A320"]  # the easyJet "Cessna"
+    assert find_proxy("4403a7", "C172") == proxies["A20N"]  # the easyJet "Cessna"
     assert find_proxy("abcdef", float("nan")) is None

@@ -120,12 +120,13 @@ OUR_PROXIES = {
     "PC24": Proxy("CNA525C", 0.0, 0.0, "ours"),  # a light jet of the same size and engines (FJ44-4A)
 }
 
-# Aircraft whose type is missing or wrong in the data (lessons 05 and 06), by ICAO address.
+# Aircraft whose type is missing or wrong in adsb.lol's data, by ICAO address. Their real types are in
+# the records of Lisbon Finals, a station that photographs them (lesson 17).
 OUR_TYPES = {
-    "4403a7": "A320",  # OE-DWW: called a Cessna 172, but it flies for easyJet and says it's "large"
-    "495154": "A20N",  # three TAP aircraft without a type: the type TAP flew most that day
-    "495155": "A20N",
-    "4952d3": "A20N",
+    "4403a7": "A20N",  # OE-LUI of easyJet Europe, which our data calls OE-DWW, a Cessna 172
+    "495154": "A21N",  # CS-TJT of TAP
+    "495155": "A21N",  # CS-TJU
+    "4952d3": "A21N",  # CS-TVS
 }
 
 
