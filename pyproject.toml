@@ -16,7 +16,6 @@ dependencies = [
     "pyarrow==26.0.1",
     "pypdf==6.10.0",
     "pyproj==3.8.0",
-    "pytest==9.2.0",
 ]
 
 [project.scripts]
@@ -29,3 +28,8 @@ build-backend = "uv_build"
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+
+[dependency-groups]
+dev = [
+    "pytest==9.2.0",
+]
