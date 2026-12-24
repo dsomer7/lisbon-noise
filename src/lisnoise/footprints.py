@@ -42,15 +42,16 @@ def calculate(movements: list[Movement], grid: Grid, workers: int = WORKERS) -> 
     return result
 
 
-def load_footprints(movements: list[Movement], grid: Grid, cache: Path = CACHE) -> np.ndarray:
+def load_footprints(movements: list[Movement], grid: Grid, cache: Path = CACHE,
+                    workers: int = WORKERS) -> np.ndarray:
     """The same as `calculate`, but from the disk if nothing has changed since the last time."""
     label = cache.with_suffix(".sha256")
     current = fingerprint(movements, grid)
     if cache.exists() and label.exists() and label.read_text() == current:
         return np.load(cache, mmap_mode="r")
-    print(f"calculating {len(movements)} footprints with {WORKERS} processes...")
+    print(f"calculating {len(movements)} footprints with {workers} processes...")
     start = time.perf_counter()
-    result = calculate(movements, grid)
+    result = calculate(movements, grid, workers)
     label.unlink(missing_ok=True)  # if we're interrupted while writing, there's no label: calculate again
     np.save(cache, result)
     label.write_text(current)

@@ -1,0 +1,112 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Aircraft noise around Lisbon airport</title>
+<link rel="stylesheet" href="https://unpkg.com/maplibre-gl@6.23.1/dist/maplibre-gl.css">
+<style>
+  body { margin: 0; font: 14px/1.4 system-ui, sans-serif; color: #222; }
+  #map { position: absolute; inset: 0; background: #e8e8e4; }
+  #panel { position: absolute; top: 10px; left: 10px; width: 270px; max-height: calc(100% - 80px); overflow: auto;
+           box-sizing: border-box; padding: 12px 14px; background: white; border-radius: 6px;
+           box-shadow: 0 1px 6px rgb(0 0 0 / 30%); }
+  h1 { font-size: 17px; margin: 0; }
+  p { margin: 6px 0; }
+  .row { display: flex; align-items: center; gap: 8px; }
+  .swatch { width: 26px; height: 14px; border: 1px solid #0003; }
+  .small { font-size: 12px; color: #555; }
+  label { display: block; }
+</style>
+<div id="map"></div>
+<div id="panel">
+  <h1>Aircraft noise, <span id="date"></span></h1>
+  <p id="summary"></p>
+  <div id="metrics"></div>
+  <p id="meaning" class="small"></p>
+  <div id="legend"></div>
+  <p class="small">Click anywhere for the level at that point.</p>
+  <p class="small" id="caveat"></p>
+</div>
+<script id="data" type="application/json">__DATA__</script>
+<script type="module">
+  const data = JSON.parse(document.getElementById("data").textContent);
+  const element = (id) => document.getElementById(id);
+  let shown = Object.keys(data.metrics)[0];
+
+  // The panel works without the internet, so it comes first.
+  element("date").textContent = data.date;
+  element("summary").textContent = data.summary;
+  element("caveat").textContent = data.caveat;
+
+  function fillPanel() {
+    const metric = data.metrics[shown];
+    element("meaning").textContent = metric.meaning;
+    element("legend").replaceChildren(...metric.bands.features.map(({ properties }) => {
+      const row = document.createElement("div");
+      row.className = "row";
+      const swatch = document.createElement("span");
+      swatch.className = "swatch";
+      swatch.style.background = properties.colour;
+      row.append(swatch, `${properties.label}: ${properties.area_km2} km²`);
+      return row;
+    }));
+  }
+
+  for (const name of Object.keys(data.metrics)) {
+    const label = document.createElement("label");
+    const button = document.createElement("input");
+    button.type = "radio";
+    button.name = "metric";
+    button.checked = name === shown;
+    button.addEventListener("change", () => { shown = name; fillPanel(); showMetric(); });
+    label.append(button, ` ${name}`);
+    element("metrics").append(label);
+  }
+  fillPanel();
+
+  const { Map, Marker, NavigationControl, Popup, ScaleControl } =
+    await import("https://unpkg.com/maplibre-gl@6.23.1/dist/maplibre-gl.mjs").catch((error) => {
+      element("caveat").append(" The map itself needs the internet: the drawing library couldn't be loaded.");
+      throw error;
+    });
+  const map = new Map({
+    container: "map",
+    style: "https://tiles.openfreemap.org/styles/positron",
+    bounds: data.bounds,
+    attributionControl: { compact: false, customAttribution: data.credits },
+  });
+  map.addControl(new NavigationControl());
+  map.addControl(new ScaleControl(), "bottom-right");
+
+  function showMetric() {
+    map.getSource("bands")?.setData(data.metrics[shown].bands);
+  }
+
+  map.on("load", () => {
+    const firstLabel = map.getStyle().layers.find((layer) => layer.type === "symbol")?.id;
+    map.addSource("bands", { type: "geojson", data: data.metrics[shown].bands });
+    map.addLayer({ id: "bands", type: "fill", source: "bands",
+                   paint: { "fill-color": ["get", "colour"], "fill-opacity": 0.55 } }, firstLabel);
+    map.addLayer({ id: "edges", type: "line", source: "bands",
+                   paint: { "line-color": ["get", "colour"], "line-width": 1 } }, firstLabel);
+  });
+
+  function levelAt({ lng, lat }) {
+    const { west, south, step_lon, step_lat, columns, rows } = data.grid;
+    const column = Math.round((lng - west) / step_lon), row = Math.round((lat - south) / step_lat);
+    if (column < 0 || column >= columns || row < 0 || row >= rows) return null;
+    return data.metrics[shown].levels[row * columns + column];
+  }
+
+  map.on("click", (event) => {
+    const level = levelAt(event.lngLat);
+    const text = level === null ? "Outside our grid" : `${shown}: about ${level} ${data.metrics[shown].unit}`;
+    new Popup().setLngLat(event.lngLat).setText(text).addTo(map);
+  });
+
+  for (const place of data.places) {
+    new Marker({ color: place.colour, scale: 0.6 }).setLngLat([place.lon, place.lat])
+      .setPopup(new Popup().setText(place.text)).addTo(map);
+  }
+</script>
+</html>

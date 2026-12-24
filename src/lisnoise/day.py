@@ -6,13 +6,16 @@ from pathlib import Path
 import pandas as pd
 
 from lisnoise.airport import FEET, RunwayEnd, load_runway_ends, to_local
-from lisnoise.anp import Aircraft, Proxy, find_proxy, load_aircraft
+from lisnoise.anp import OUR_TYPES, Aircraft, Proxy, find_proxy, load_aircraft
 from lisnoise.flightpath import Point, build_segments, subdivide
 from lisnoise.flights import classify_flights, number_flights
 from lisnoise.metar import load_metars
 from lisnoise.motion import arrival_path, departure_path
 from lisnoise.quality import add_qnh
 from lisnoise.thrust import Air
+
+
+UNKNOWN_TYPE = "A20N"  # what we take for an aircraft without a type: the most common one in Lisbon
 
 
 @dataclass(frozen=True)
@@ -33,6 +36,7 @@ class Day:
     moves: pd.DataFrame  # one row per arrival or departure
     flying: dict[int, pd.DataFrame]  # each flight's positions in the air
     ground: dict[str, pd.DataFrame]  # each aircraft's positions on the ground
+    left_out: pd.DataFrame  # like `moves`: those that we can't calculate
 
     def movement(self, flight: int) -> Movement:
         """Everything about one flight (a row number of `moves`)."""
@@ -68,6 +72,18 @@ def is_military(registrations: pd.Series) -> pd.Series:
     return registrations.str.fullmatch(r"\d+", na=False)
 
 
+def complete_types(moves: pd.DataFrame) -> pd.DataFrame:
+    """The moves with a type for every aircraft, and a column `guessed`, true where we had to invent it."""
+    types = moves["icao"].map(OUR_TYPES).fillna(moves["type"])
+    return moves.assign(type=types.fillna(UNKNOWN_TYPE), guessed=types.isna())
+
+
+def can_calculate(moves: pd.DataFrame) -> pd.Series:
+    """Whether a move has a runway, and a stand-in in the noise database."""
+    stand_in = [find_proxy(icao, icao_type) is not None for icao, icao_type in zip(moves["icao"], moves["type"])]
+    return moves["runway"].notna() & pd.Series(stand_in, index=moves.index, dtype=bool)
+
+
 def load_day(points_file: Path, runways_file: Path, metar_file: Path) -> Day:
     points = pd.read_parquet(points_file)
     ends = load_runway_ends(runways_file)
@@ -79,6 +95,9 @@ def load_day(points_file: Path, runways_file: Path, metar_file: Path) -> Day:
         time=moves["end"].where(moves["kind"] == "arrival", moves["start"]),  # when it's at the runway
         military=is_military(moves["registration"]),
     )
+    moves = complete_types(moves)
+    possible = can_calculate(moves)
+    moves, left_out = moves[possible], moves[~possible]
     flying = add_qnh(flying[flying["flight"].isin(moves.index)], metars)
 
     ground = points[points["on_ground"]].sort_values("time")
@@ -90,4 +109,5 @@ def load_day(points_file: Path, runways_file: Path, metar_file: Path) -> Day:
         moves=moves,
         flying=dict(list(flying.groupby("flight"))),
         ground=dict(list(ground.groupby("icao"))),
+        left_out=left_out,
     )
